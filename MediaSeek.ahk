@@ -44,7 +44,7 @@ class MediaSeeker {
             throw ValueError("PositionDisplayMs exceeds the maximum timer period")
         this.Settings := settings
         this.Api := api
-        this.PositionDisplay := settings.ShowPosition ? MediaPositionDisplay(settings.PositionDisplayMs) : 0
+        this.PositionDisplay := settings.ShowPosition ? MediaPositionDisplay(settings.PositionDisplayMs, api) : 0
         this.Pending := []
         this.Session := 0
         this.SelectedSession := 0
@@ -276,7 +276,7 @@ class MediaSeeker {
             SplitPath(app, , , &extension, &name)
             this.Session.App := extension = "exe" ? StrUpper(SubStr(name, 1, 1)) SubStr(name, 2) : app
         }
-        this.PositionDisplay.Show(this.Session.App, target, endTime)
+        this.PositionDisplay.Show(this.Session.App, target, endTime, this.Session)
     }
 
     ClearLastSeek() {
@@ -320,12 +320,21 @@ MediaTarget(position, inputs, minimum, maximum) {
 }
 
 class MediaPositionDisplay {
-    __New(duration) {
+    static Width := 380
+    static Height := 112
+
+    __New(duration, api := 0) {
         this.Duration := duration
+        this.Api := api
         this.Monitor := 0
         this.Window := 0
-        this.TextWidth := 0
+        this.Session := 0
+        this.DetailsRead := 0
+        this.NextDetailsAt := 0
+        this.Artist := ""
+        this.HasArtwork := false
         this.HideTimer := ObjBindMethod(this, "Hide")
+        this.DetailsTimer := ObjBindMethod(this, "PollDetails")
     }
 
     CaptureMonitor() {
@@ -333,30 +342,138 @@ class MediaPositionDisplay {
         this.Monitor := DllCall("MonitorFromWindow", "ptr", foreground, "uint", 2, "ptr")
     }
 
-    Show(app, target, endTime) {
+    Show(app, target, endTime, session := 0) {
         if !this.Window {
             ; WS_EX_NOACTIVATE and WS_EX_TRANSPARENT keep the display out of the way.
             this.Window := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x08000020", "MediaSeek")
             WinSetTransparent(255, this.Window.Hwnd)
             this.Window.BackColor := "202124"
-            this.Window.MarginX := 16
-            this.Window.MarginY := 11
+            contentWidth := MediaPositionDisplay.Width - 32
+            detailOptions := " w" (contentWidth - 96 - 12) " r1 0x4080"
             this.Window.SetFont("s10 cBAC4D2", "Segoe UI")
-            this.AppText := this.Window.AddText("w208 r1 0x4080")
+            this.AppText := this.Window.AddText("x16 y11" detailOptions)
+            this.Window.SetFont("s12 cFFFFFF", "Segoe UI Semibold")
+            this.TitleText := this.Window.AddText("x16 y30" detailOptions " Hidden")
+            this.Window.SetFont("s10 cBAC4D2", "Segoe UI")
+            this.ArtistText := this.Window.AddText("x16 y52" detailOptions " Hidden")
             this.Window.SetFont("s19 cFFFFFF", "Consolas")
-            this.TimeText := this.Window.AddText("xm y+3 w208 r1")
+            this.TimeText := this.Window.AddText("x16 y71 w" contentWidth " r1")
+            this.Picture := this.Window.AddPicture("Hidden")
         }
 
-        time := MediaFormatTime(target) " / " MediaFormatTime(endTime)
-        width := Max(208, StrLen(time) * 15)
-        if width != this.TextWidth {
-            this.AppText.Move(, , width)
-            this.TimeText.Move(, , width)
-            this.TextWidth := width
+        if (!session && this.Session) || (session && (!this.Session || this.Session.Key != session.Key)) {
+            this.StopDetails()
+            this.Session := session
+            this.NextDetailsAt := 0
+            this.Artist := ""
+            this.TitleText.Text := ""
+            this.SetArtwork(0)
         }
         this.AppText.Text := app
-        this.TimeText.Text := time
+        this.TimeText.Text := MediaFormatTime(target) " / " MediaFormatTime(endTime)
+        this.RenderDetails()
+        this.ShowWindow()
+        SetTimer(this.HideTimer, -this.Duration)
 
+        now := MediaNowMs()
+        if this.Api && session && !this.DetailsRead && now >= this.NextDetailsAt {
+            this.NextDetailsAt := now + 500
+            operation := 0
+            try operation := this.Api.BeginDetails(session)
+            if operation && this.Session && this.Session.Key = session.Key {
+                this.DetailsRead := {Operation: operation, Image: false, Deadline: now + this.Duration}
+                SetTimer(this.DetailsTimer, 30)
+            }
+        }
+    }
+
+    PollDetails() {
+        request := this.DetailsRead
+        if !request
+            return
+        next := 0
+        artwork := 0
+        details := {Title: "", Artist: ""}
+        failed := false
+        try {
+            if MediaNowMs() >= request.Deadline
+                throw Error("Media details timed out")
+            if this.Api.IsPending(request.Operation)
+                return
+            if request.Image
+                artwork := this.Api.ThumbnailResult(request.Operation)
+            else {
+                details := this.Api.DetailsResult(request.Operation)
+                if details.Thumbnail
+                    try next := this.Api.BeginThumbnail(details.Thumbnail)
+            }
+        } catch {
+            failed := true
+        }
+
+        previousCritical := Critical()
+        try {
+            if this.DetailsRead != request {
+                if next
+                    try this.Api.Cancel(next)
+                return
+            }
+            if failed {
+                this.StopDetails()
+                return
+            }
+            if request.Image
+                this.SetArtwork(artwork)
+            else {
+                if !next || details.Title != this.TitleText.Text || details.Artist != this.Artist
+                    this.SetArtwork(0)
+                this.TitleText.Text := details.Title
+                this.Artist := details.Artist
+            }
+            this.DetailsRead := next ? {Operation: next, Image: true, Deadline: request.Deadline} : 0
+            if !next
+                SetTimer(this.DetailsTimer, 0)
+            this.RenderDetails()
+        } finally {
+            Critical(previousCritical)
+            if artwork
+                DllCall("DeleteObject", "ptr", artwork.Handle)
+        }
+    }
+
+    StopDetails() {
+        request := this.DetailsRead
+        this.DetailsRead := 0
+        SetTimer(this.DetailsTimer, 0)
+        if request
+            try this.Api.Cancel(request.Operation)
+    }
+
+    SetArtwork(artwork) {
+        if artwork {
+            try {
+                this.Picture.Value := "*w0 *h0 HBITMAP:*" artwork.Handle
+                this.Picture.Move(MediaPositionDisplay.Width - 16 - artwork.Width,
+                    11 + (56 - artwork.Height) // 2, artwork.Width, artwork.Height)
+                this.Picture.Visible := true
+                this.HasArtwork := true
+                return
+            }
+        }
+        if this.HasArtwork {
+            this.Picture.Visible := false
+            try this.Picture.Value := ""
+            this.HasArtwork := false
+        }
+    }
+
+    RenderDetails() {
+        this.TitleText.Visible := this.TitleText.Text != ""
+        this.ArtistText.Text := this.Artist
+        this.ArtistText.Visible := this.Artist != ""
+    }
+
+    ShowWindow() {
         info := Buffer(40, 0)
         NumPut("uint", info.Size, info)
         if this.Monitor && DllCall("GetMonitorInfoW", "ptr", this.Monitor, "ptr", info, "int") {
@@ -369,16 +486,22 @@ class MediaPositionDisplay {
 
         scale := A_ScreenDPI / 96
         inset := Round(20 * scale)
-        windowWidth := Round(width * scale) + 2 * Round(this.Window.MarginX * scale)
-        x := Max(left, right - inset - windowWidth)
-        this.Window.Show(Format("NA AutoSize x{} y{}", x, top + inset))
-        SetTimer(this.HideTimer, -this.Duration)
+        width := MediaPositionDisplay.Width
+        height := MediaPositionDisplay.Height
+        x := Max(left, right - inset - Round(width * scale))
+        this.Window.Show(Format("NA x{} y{} w{} h{}", x, top + inset, width, height))
     }
 
     Hide() {
         SetTimer(this.HideTimer, 0)
-        if this.Window
+        this.StopDetails()
+        this.Session := 0
+        this.Artist := ""
+        if this.Window {
             this.Window.Hide()
+            this.TitleText.Text := ""
+            this.SetArtwork(0)
+        }
     }
 }
 
@@ -394,8 +517,11 @@ class MediaAbi {
     static Manager := {GetCurrentSession: 6, GetSessions: 7}
     static ManagerStatics := {RequestAsync: 6}
     static VectorView := {GetAt: 6, Size: 7}
-    static Session := {SourceAppUserModelId: 6, GetTimelineProperties: 8,
+    static Session := {SourceAppUserModelId: 6, TryGetMediaPropertiesAsync: 7, GetTimelineProperties: 8,
         GetPlaybackInfo: 9, TryChangePlaybackPositionAsync: 24}
+    static MediaProperties := {Title: 6, AlbumArtist: 8, Artist: 9, Thumbnail: 15}
+    static StreamReference := {OpenReadAsync: 6}
+    static RandomAccessStream := {Size: 6}
     static Playback := {Controls: 6, Status: 7, Rate: 10}
     static Controls := {IsPlaybackPositionEnabled: 20}
     static Timeline := {StartTime: 6, EndTime: 7, MinSeekTime: 8,
@@ -480,16 +606,41 @@ class MediaApi {
     }
 
     SourceApp(session) {
-        name := 0
-        try {
-            ComCall(MediaAbi.Session.SourceAppUserModelId, session.Handle, "ptr*", &name)
-            buffer := DllCall("combase\WindowsGetStringRawBuffer", "ptr", name,
-                "uint*", &length := 0, "ptr")
-            return length ? StrGet(buffer, length, "UTF-16") : "Media"
-        } finally {
-            if name
-                DllCall("combase\WindowsDeleteString", "ptr", name)
+        name := MediaReadString(session.Handle, MediaAbi.Session.SourceAppUserModelId)
+        return name != "" ? name : "Media"
+    }
+
+    BeginDetails(session) => MediaGet(session.Handle, MediaAbi.Session.TryGetMediaPropertiesAsync)
+
+    DetailsResult(operation) {
+        properties := MediaGet(operation, MediaAbi.AsyncOperation.GetResults)
+        details := {Title: "", Artist: "", Thumbnail: 0}
+        if properties {
+            try details.Title := MediaReadString(properties, MediaAbi.MediaProperties.Title)
+            try details.Artist := MediaReadString(properties, MediaAbi.MediaProperties.Artist)
+            if details.Artist = ""
+                try details.Artist := MediaReadString(properties, MediaAbi.MediaProperties.AlbumArtist)
+            try details.Thumbnail := MediaGet(properties, MediaAbi.MediaProperties.Thumbnail)
         }
+        return details
+    }
+
+    BeginThumbnail(reference) => MediaGet(reference, MediaAbi.StreamReference.OpenReadAsync)
+
+    ThumbnailResult(operation) {
+        stream := MediaGet(operation, MediaAbi.AsyncOperation.GetResults)
+        if !stream
+            return 0
+        randomAccess := ComObjQuery(stream, "{905A0FE1-BC53-11DF-8C49-001E4FC686DA}")
+        size := MediaGet(randomAccess, MediaAbi.RandomAccessStream.Size, "int64")
+        if size <= 0 || size > 8 * 1024 * 1024
+            return 0
+        iid := Buffer(16)
+        DllCall("ole32\CLSIDFromString", "wstr", "{0000000C-0000-0000-C000-000000000046}",
+            "ptr", iid, "HRESULT")
+        DllCall("shcore\CreateStreamOverRandomAccessStream", "ptr", randomAccess.Ptr,
+            "ptr", iid, "ptr*", &input := 0, "HRESULT")
+        return MediaDecodeArtwork(ComValue(13, input, 1))
     }
 
     BeginSeek(session, target) {
@@ -537,6 +688,59 @@ MediaManager(timeoutMs) {
 MediaGet(object, index, type := "ptr") {
     ComCall(index, object, type "*", &value := 0)
     return type = "ptr" && value ? ComValue(13, value, 1) : value
+}
+
+MediaReadString(object, index) {
+    name := 0
+    try {
+        ComCall(index, object, "ptr*", &name)
+        buffer := DllCall("combase\WindowsGetStringRawBuffer", "ptr", name,
+            "uint*", &length := 0, "ptr")
+        return length ? StrGet(buffer, length, "UTF-16") : ""
+    } finally {
+        if name
+            DllCall("combase\WindowsDeleteString", "ptr", name)
+    }
+}
+
+MediaDecodeArtwork(stream) {
+    module := DllCall("LoadLibraryW", "wstr", "gdiplus.dll", "ptr")
+    if !module
+        return 0
+    token := 0
+    source := 0
+    scaled := 0
+    try {
+        options := Buffer(A_PtrSize = 8 ? 24 : 16, 0)
+        NumPut("uint", 1, options)
+        if DllCall("gdiplus\GdiplusStartup", "uptr*", &token, "ptr", options, "ptr", 0)
+            return 0
+        if DllCall("gdiplus\GdipCreateBitmapFromStream", "ptr", stream.Ptr, "ptr*", &source)
+            return 0
+        if DllCall("gdiplus\GdipGetImageWidth", "ptr", source, "uint*", &width := 0)
+            || DllCall("gdiplus\GdipGetImageHeight", "ptr", source, "uint*", &height := 0)
+            || !width || !height || width * height > 16000000
+            return 0
+        scale := Min(96 / width, 56 / height)
+        width := Max(1, Round(width * scale))
+        height := Max(1, Round(height * scale))
+        dpi := A_ScreenDPI / 96
+        if DllCall("gdiplus\GdipGetImageThumbnail", "ptr", source, "uint", Round(width * dpi),
+            "uint", Round(height * dpi), "ptr*", &scaled, "ptr", 0, "ptr", 0)
+            return 0
+        if DllCall("gdiplus\GdipCreateHBITMAPFromBitmap", "ptr", scaled, "ptr*", &bitmap := 0,
+            "uint", 0xFF202124)
+            return 0
+        return {Handle: bitmap, Width: width, Height: height}
+    } finally {
+        if scaled
+            DllCall("gdiplus\GdipDisposeImage", "ptr", scaled)
+        if source
+            DllCall("gdiplus\GdipDisposeImage", "ptr", source)
+        if token
+            DllCall("gdiplus\GdiplusShutdown", "uptr", token)
+        DllCall("FreeLibrary", "ptr", module)
+    }
 }
 
 MediaAsyncStatus(operation) {
