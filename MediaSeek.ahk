@@ -12,7 +12,7 @@ MediaSeekSettings := {
     SendIntervalMs: 100,
     TimeoutMs: 1500,
     ShowPosition: true,
-    PositionDisplayMs: 800
+    PositionDisplayMs: 1000
 }
 
 if A_LineFile = A_ScriptFullPath {
@@ -40,6 +40,7 @@ class MediaSeeker {
             throw ValueError("PositionDisplayMs exceeds the maximum timer period")
         this.Settings := settings
         this.Api := api
+        this.PositionDisplay := settings.ShowPosition ? MediaPositionDisplay(settings.PositionDisplayMs) : 0
         this.Pending := []
         this.Session := 0
         this.Operation := 0
@@ -57,6 +58,8 @@ class MediaSeeker {
         previousCritical := Critical()
         this.Pending.Push(seconds)
         if !this.Running {
+            if this.PositionDisplay
+                this.PositionDisplay.CaptureMonitor()
             this.Running := true
             SetTimer(this.Timer, 15)
         }
@@ -97,7 +100,7 @@ class MediaSeeker {
             }
             if this.Session && now - this.LastSentAt < this.Settings.SendIntervalMs
                 return
-            snapshot := this.Session ? this.Api.ReadSnapshot(this.Session) : 0
+            snapshot := this.Session ? this.Api.ReadSnapshot(this.Session, this.Settings.ShowPosition) : 0
         } catch {
             this.Api.Reset()
             snapshot := 0
@@ -129,8 +132,8 @@ class MediaSeeker {
         } else
             this.LastSeek := 0
 
-        if this.Settings.ShowPosition
-            this.ShowPosition(plan.Target, snapshot.Maximum)
+        if this.PositionDisplay
+            this.ShowPosition(plan.Target, snapshot.EndTime)
     }
 
     TakePending() {
@@ -203,19 +206,20 @@ class MediaSeeker {
         this.ClearLastSeek()
     }
 
-    ShowPosition(target, maximum) {
+    ShowPosition(target, endTime) {
         if !this.Session.HasOwnProp("App") {
             app := "Media"
             try app := this.Api.SourceApp(this.Session)
-            this.Session.App := app
+            SplitPath(app, , , &extension, &name)
+            this.Session.App := extension = "exe" ? StrUpper(SubStr(name, 1, 1)) SubStr(name, 2) : app
         }
-        MediaShowPosition(this.Session.App, target, maximum, this.Settings.PositionDisplayMs)
+        this.PositionDisplay.Show(this.Session.App, target, endTime)
     }
 
     ClearLastSeek() {
         this.LastSeek := 0
-        if this.Settings.ShowPosition
-            MediaHidePosition()
+        if this.PositionDisplay
+            this.PositionDisplay.Hide()
     }
 }
 
@@ -252,18 +256,74 @@ MediaTarget(position, inputs, minimum, maximum) {
     return Round(position)
 }
 
-MediaShowPosition(app, target, maximum, duration) {
-    ToolTip(app "`nTarget: " MediaFormatTime(target) " / " MediaFormatTime(maximum))
-    SetTimer(MediaHidePosition, -duration)
-}
+class MediaPositionDisplay {
+    __New(duration) {
+        this.Duration := duration
+        this.Monitor := 0
+        this.Window := 0
+        this.TextWidth := 0
+        this.HideTimer := ObjBindMethod(this, "Hide")
+    }
 
-MediaHidePosition() => ToolTip()
+    CaptureMonitor() {
+        foreground := DllCall("GetForegroundWindow", "ptr")
+        this.Monitor := DllCall("MonitorFromWindow", "ptr", foreground, "uint", 2, "ptr")
+    }
+
+    Show(app, target, endTime) {
+        if !this.Window {
+            ; WS_EX_NOACTIVATE and WS_EX_TRANSPARENT keep the display out of the way.
+            this.Window := Gui("+AlwaysOnTop -Caption +ToolWindow +E0x08000020", "MediaSeek")
+            WinSetTransparent(255, this.Window.Hwnd)
+            this.Window.BackColor := "202124"
+            this.Window.MarginX := 16
+            this.Window.MarginY := 11
+            this.Window.SetFont("s10 cBAC4D2", "Segoe UI")
+            this.AppText := this.Window.AddText("w208 r1 0x4080")
+            this.Window.SetFont("s19 cFFFFFF", "Consolas")
+            this.TimeText := this.Window.AddText("xm y+3 w208 r1")
+        }
+
+        time := MediaFormatTime(target) " / " MediaFormatTime(endTime)
+        width := Max(208, StrLen(time) * 15)
+        if width != this.TextWidth {
+            this.AppText.Move(, , width)
+            this.TimeText.Move(, , width)
+            this.TextWidth := width
+        }
+        this.AppText.Text := app
+        this.TimeText.Text := time
+
+        info := Buffer(40, 0)
+        NumPut("uint", info.Size, info)
+        if this.Monitor && DllCall("GetMonitorInfoW", "ptr", this.Monitor, "ptr", info, "int") {
+            ; MONITORINFO places the working rectangle after the monitor rectangle.
+            left := NumGet(info, 20, "int")
+            top := NumGet(info, 24, "int")
+            right := NumGet(info, 28, "int")
+        } else
+            MonitorGetWorkArea(, &left, &top, &right)
+
+        scale := A_ScreenDPI / 96
+        inset := Round(20 * scale)
+        windowWidth := Round(width * scale) + 2 * Round(this.Window.MarginX * scale)
+        x := Max(left, right - inset - windowWidth)
+        this.Window.Show(Format("NA AutoSize x{} y{}", x, top + inset))
+        SetTimer(this.HideTimer, -this.Duration)
+    }
+
+    Hide() {
+        SetTimer(this.HideTimer, 0)
+        if this.Window
+            this.Window.Hide()
+    }
+}
 
 MediaFormatTime(ticks) {
     seconds := Max(0, Floor(ticks / 10000000))
     return seconds >= 3600
         ? Format("{}:{:02}:{:02}", seconds // 3600, Mod(seconds // 60, 60), Mod(seconds, 60))
-        : Format("{}:{:02}", seconds // 60, Mod(seconds, 60))
+        : Format("{:02}:{:02}", seconds // 60, Mod(seconds, 60))
 }
 
 ; ABI method slots are grouped by their owning interface, not by numeric value.
@@ -301,7 +361,7 @@ class MediaApi {
         return {Handle: session, Key: identity.Ptr}
     }
 
-    ReadSnapshot(selectedSession) {
+    ReadSnapshot(selectedSession, includeEndTime := false) {
         session := selectedSession.Handle
         playback := MediaGet(session, MediaAbi.Session.GetPlaybackInfo)
         controls := MediaGet(playback, MediaAbi.Playback.Controls)
@@ -311,8 +371,11 @@ class MediaApi {
         minimum := Max(MediaGet(timeline, MediaAbi.Timeline.StartTime, "int64"),
             MediaGet(timeline, MediaAbi.Timeline.MinSeekTime, "int64"))
         maximum := MediaGet(timeline, MediaAbi.Timeline.MaxSeekTime, "int64")
+        endTime := maximum
+        if includeEndTime || maximum <= minimum
+            try endTime := MediaGet(timeline, MediaAbi.Timeline.EndTime, "int64")
         if maximum <= minimum
-            maximum := MediaGet(timeline, MediaAbi.Timeline.EndTime, "int64")
+            maximum := endTime
         if maximum <= minimum
             return 0
         position := MediaGet(timeline, MediaAbi.Timeline.Position, "int64")
@@ -327,7 +390,7 @@ class MediaApi {
             elapsedTicks := MediaTimelineElapsed(updated, utcNow)
         }
         return {Position: position, Updated: updated, ElapsedTicks: elapsedTicks,
-            Minimum: minimum, Maximum: maximum, Rate: rate}
+            Minimum: minimum, Maximum: maximum, EndTime: Max(maximum, endTime), Rate: rate}
     }
 
     SourceApp(session) {
