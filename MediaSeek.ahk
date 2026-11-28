@@ -17,20 +17,34 @@ MediaSeekSettings := {
 
 if A_LineFile = A_ScriptFullPath {
     seeker := MediaSeeker(MediaSeekSettings, MediaApi(MediaSeekSettings.TimeoutMs))
-    for key, seconds in MediaSeekSettings.Hotkeys
+    for key, seconds in MediaSeekSettings.Hotkeys {
+        if !IsNumber(seconds) || !seconds
+            throw ValueError("Hotkey " key " must have a nonzero number of seconds")
         Hotkey(key, ObjBindMethod(seeker, "Enqueue", seconds))
+    }
+}
+
+class MediaTiming {
+    static PositionEstimateMs := 1000
+    static TicksPerMs := 10000
 }
 
 class MediaSeeker {
     __New(settings, api) {
-        if settings.SendIntervalMs < 1 || settings.TimeoutMs < 1
-            || settings.PositionDisplayMs < 1
-            throw ValueError("Intervals must be positive milliseconds")
+        for name in ["SendIntervalMs", "TimeoutMs", "PositionDisplayMs"] {
+            milliseconds := settings.%name%
+            if !IsInteger(milliseconds) || milliseconds < 1
+                throw ValueError(name " must be a positive integer in milliseconds")
+        }
+        if settings.PositionDisplayMs > 0xFFFFFFFF
+            throw ValueError("PositionDisplayMs exceeds the maximum timer period")
         this.Settings := settings
         this.Api := api
         this.Pending := []
         this.Session := 0
         this.Operation := 0
+        this.CancelDeadline := 0
+        this.BlockedSeeks := Map()
         this.LastSeek := 0
         this.LastSentAt := -settings.SendIntervalMs
         this.Running := false
@@ -53,16 +67,17 @@ class MediaSeeker {
         if this.Busy
             return
         this.Busy := true
-        try this.Update(A_TickCount)
+        try this.Update(MediaNowMs())
         finally {
             ; Do not race an Enqueue while stopping the timer.
-            Critical
+            previousCritical := Critical()
             this.Busy := false
             if !this.Pending.Length && !this.Operation {
                 this.Session := 0
                 SetTimer(this.Timer, 0)
                 this.Running := false
             }
+            Critical(previousCritical)
         }
     }
 
@@ -70,10 +85,16 @@ class MediaSeeker {
         if !this.FinishSeek(now) || !this.Pending.Length
             return
 
-        readStarted := A_TickCount
+        readStarted := MediaNowMs()
         try {
-            if !this.Session
+            if !this.Session {
+                this.ReleaseFinishedSeeks()
                 this.Session := this.Api.CurrentSession()
+                if this.Session && this.BlockedSeeks.Has(this.Session.Key) {
+                    this.DropBatch()
+                    return
+                }
+            }
             if this.Session && now - this.LastSentAt < this.Settings.SendIntervalMs
                 return
             snapshot := this.Session ? this.Api.ReadSnapshot(this.Session) : 0
@@ -81,15 +102,14 @@ class MediaSeeker {
             this.Api.Reset()
             snapshot := 0
         }
-        now += A_TickCount - readStarted
-        ; Session acquisition can yield while the manager is initializing.
-        inputs := this.TakePending()
+        now += MediaNowMs() - readStarted
         if !snapshot {
-            this.Session := 0
-            this.ClearLastSeek()
+            this.DropBatch()
             return
         }
 
+        ; Session acquisition can yield while the manager is initializing.
+        inputs := this.TakePending()
         lastSeek := this.LastSeek && this.LastSeek.Session.Key = this.Session.Key ? this.LastSeek : 0
         plan := MediaPlanSeek(snapshot, inputs, lastSeek, now)
         if plan.ShouldSend {
@@ -100,8 +120,8 @@ class MediaSeeker {
                 return
             }
             this.LastSeek := {Session: this.Session, Timeline: snapshot,
-                Target: plan.Target, Position: plan.Target, At: now}
-        } else if plan.SameTimeline {
+                Target: plan.Target, Position: plan.Target, At: 0, ValidUntil: 0}
+        } else if plan.UseLastSeek {
             ; Re-anchor the estimate at the latest observed playback rate.
             lastSeek.Timeline := snapshot
             lastSeek.Position := plan.Position
@@ -110,7 +130,7 @@ class MediaSeeker {
             this.LastSeek := 0
 
         if this.Settings.ShowPosition
-            MediaShowPosition(snapshot.App, plan.Target, snapshot.Maximum, this.Settings.PositionDisplayMs)
+            this.ShowPosition(plan.Target, snapshot.Maximum)
     }
 
     TakePending() {
@@ -124,22 +144,72 @@ class MediaSeeker {
     FinishSeek(now) {
         if !this.Operation
             return true
-        operation := this.Operation
-        succeeded := false
+        pending := true
+        statusKnown := false
         try {
-            if this.Api.IsPending(operation) {
-                if now - this.LastSentAt < this.Settings.TimeoutMs
-                    return false
-                try this.Api.Cancel(operation)
-            } else
-                succeeded := this.Api.SeekResult(operation)
-        } catch {
-            try this.Api.Cancel(operation)
+            pending := this.Api.IsPending(this.Operation)
+            statusKnown := true
         }
-        this.Operation := 0
-        if !succeeded
+        if this.CancelDeadline && now >= this.CancelDeadline {
+            if pending {
+                ; Keep the session reference alive so its identity cannot be reused.
+                this.BlockedSeeks[this.Session.Key] := {Session: this.Session, Operation: this.Operation}
+            }
+            this.Operation := 0
+            this.CancelDeadline := 0
+            this.DropBatch()
+            return false
+        }
+
+        if !pending {
+            succeeded := false
+            if !this.CancelDeadline
+                try succeeded := this.Api.SeekResult(this.Operation)
+            this.Operation := 0
+            this.CancelDeadline := 0
+            if succeeded {
+                this.LastSeek.At := now
+                this.LastSeek.ValidUntil := now + MediaTiming.PositionEstimateMs
+            } else
+                this.ClearLastSeek()
+            return true
+        }
+
+        if !this.CancelDeadline {
+            if statusKnown && now - this.LastSentAt < this.Settings.TimeoutMs
+                return false
+            this.CancelDeadline := now + this.Settings.TimeoutMs
             this.ClearLastSeek()
-        return true
+            try this.Api.Cancel(this.Operation)
+        }
+        return false
+    }
+
+    ReleaseFinishedSeeks() {
+        finished := []
+        for key, blocked in this.BlockedSeeks {
+            pending := true
+            try pending := this.Api.IsPending(blocked.Operation)
+            if !pending
+                finished.Push(key)
+        }
+        for key in finished
+            this.BlockedSeeks.Delete(key)
+    }
+
+    DropBatch() {
+        this.TakePending()
+        this.Session := 0
+        this.ClearLastSeek()
+    }
+
+    ShowPosition(target, maximum) {
+        if !this.Session.HasOwnProp("App") {
+            app := "Media"
+            try app := this.Api.SourceApp(this.Session)
+            this.Session.App := app
+        }
+        MediaShowPosition(this.Session.App, target, maximum, this.Settings.PositionDisplayMs)
     }
 
     ClearLastSeek() {
@@ -151,17 +221,26 @@ class MediaSeeker {
 
 MediaPlanSeek(snapshot, inputs, lastSeek, now) {
     ; A player can still report the position from before the last successful seek.
-    sameTimeline := lastSeek && lastSeek.Timeline.Updated = snapshot.Updated
+    useLastSeek := lastSeek && now < lastSeek.ValidUntil
+        && lastSeek.Timeline.Updated = snapshot.Updated && lastSeek.Timeline.Position = snapshot.Position
         && lastSeek.Timeline.Minimum = snapshot.Minimum && lastSeek.Timeline.Maximum = snapshot.Maximum
-    position := sameTimeline
-        ? lastSeek.Position + (now - lastSeek.At) * 10000 * lastSeek.Timeline.Rate
-        : snapshot.Position
+    position := useLastSeek
+        ? lastSeek.Position + (now - lastSeek.At) * MediaTiming.TicksPerMs * lastSeek.Timeline.Rate
+        : snapshot.Position + snapshot.ElapsedTicks * snapshot.Rate
     position := MediaClamp(position, snapshot.Minimum, snapshot.Maximum)
     target := MediaTarget(position, inputs, snapshot.Minimum, snapshot.Maximum)
-    duplicateBoundary := sameTimeline && target = lastSeek.Target
+    duplicateBoundary := useLastSeek && target = lastSeek.Target
         && (target = snapshot.Minimum || target = snapshot.Maximum)
-    return {Position: position, Target: target, SameTimeline: sameTimeline,
+    return {Position: position, Target: target, UseLastSeek: useLastSeek,
         ShouldSend: target != Round(position) && !duplicateBoundary}
+}
+
+MediaNowMs() => DllCall("GetTickCount64", "int64")
+
+MediaTimelineElapsed(updated, utcNow) {
+    if updated <= 0
+        return 0
+    return Min(Max(0, utcNow - updated), MediaTiming.PositionEstimateMs * MediaTiming.TicksPerMs)
 }
 
 MediaClamp(position, minimum, maximum) => Min(maximum, Max(minimum, position))
@@ -201,7 +280,7 @@ class MediaAbi {
     static AsyncInfo := {Status: 7, Cancel: 9}
     static AsyncOperation := {GetResults: 8}
     static Playing := 4
-    static Started := 0
+    static AsyncStatus := {Started: 0, Completed: 1, Canceled: 2, Error: 3}
 }
 
 class MediaApi {
@@ -239,26 +318,28 @@ class MediaApi {
         position := MediaGet(timeline, MediaAbi.Timeline.Position, "int64")
         updated := MediaGet(timeline, MediaAbi.Timeline.LastUpdatedTime, "int64")
         rate := 0.0
+        elapsedTicks := 0
         if MediaGet(playback, MediaAbi.Playback.Status, "int") = MediaAbi.Playing {
             rate := 1.0
             if reference := MediaGet(playback, MediaAbi.Playback.Rate)
                 rate := MediaGet(reference, MediaAbi.Reference.Value, "double")
-            DllCall("GetSystemTimeAsFileTime", "int64*", &now := 0)
-            position += Max(0, now - updated) * rate
+            DllCall("GetSystemTimeAsFileTime", "int64*", &utcNow := 0)
+            elapsedTicks := MediaTimelineElapsed(updated, utcNow)
         }
-        return {App: this.SourceApp(session),
-            Position: MediaClamp(position, minimum, maximum), Updated: updated,
+        return {Position: position, Updated: updated, ElapsedTicks: elapsedTicks,
             Minimum: minimum, Maximum: maximum, Rate: rate}
     }
 
     SourceApp(session) {
-        ComCall(MediaAbi.Session.SourceAppUserModelId, session, "ptr*", &name := 0)
+        name := 0
         try {
+            ComCall(MediaAbi.Session.SourceAppUserModelId, session.Handle, "ptr*", &name)
             buffer := DllCall("combase\WindowsGetStringRawBuffer", "ptr", name,
                 "uint*", &length := 0, "ptr")
             return length ? StrGet(buffer, length, "UTF-16") : "Media"
         } finally {
-            DllCall("combase\WindowsDeleteString", "ptr", name)
+            if name
+                DllCall("combase\WindowsDeleteString", "ptr", name)
         }
     }
 
@@ -268,7 +349,18 @@ class MediaApi {
         return ComValue(13, operation, 1)
     }
 
-    IsPending(operation) => MediaAsyncStatus(operation) = MediaAbi.Started
+    IsPending(operation) {
+        status := MediaAsyncStatus(operation)
+        switch status {
+            case MediaAbi.AsyncStatus.Started:
+                return true
+            case MediaAbi.AsyncStatus.Completed, MediaAbi.AsyncStatus.Canceled, MediaAbi.AsyncStatus.Error:
+                return false
+            default:
+                throw Error("Unknown media operation status: " status)
+        }
+    }
+
     SeekResult(operation) => MediaGet(operation, MediaAbi.AsyncOperation.GetResults, "uchar")
     Cancel(operation) => MediaCancel(operation)
 }
@@ -310,10 +402,10 @@ MediaCancel(operation) {
 
 ; Only initial manager acquisition waits; seek operations are polled by Tick.
 MediaAwait(operation, timeoutMs) {
-    started := A_TickCount
-    while MediaAsyncStatus(operation) = MediaAbi.Started {
-        if A_TickCount - started >= timeoutMs {
-            MediaCancel(operation)
+    started := MediaNowMs()
+    while MediaAsyncStatus(operation) = MediaAbi.AsyncStatus.Started {
+        if MediaNowMs() - started >= timeoutMs {
+            try MediaCancel(operation)
             throw Error("Media manager initialization timed out")
         }
         Sleep(10)
