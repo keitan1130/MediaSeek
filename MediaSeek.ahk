@@ -3,8 +3,12 @@
 
 ; User settings: seconds and milliseconds.
 MediaSeekSettings := {
-    LargeSeconds: 10,
-    SmallSeconds: 1,
+    Hotkeys: Map(
+        "^!+F7", -10,
+        "^!+F8", 10,
+        "^!+F9", -1,
+        "^!+F10", 1
+    ),
     SendIntervalMs: 100,
     TimeoutMs: 1500,
     ShowPosition: true,
@@ -13,10 +17,8 @@ MediaSeekSettings := {
 
 if A_LineFile = A_ScriptFullPath {
     seeker := MediaSeeker(MediaSeekSettings, MediaApi(MediaSeekSettings.TimeoutMs))
-    Hotkey("^!+F7", (*) => seeker.Enqueue(-MediaSeekSettings.LargeSeconds))
-    Hotkey("^!+F8", (*) => seeker.Enqueue(MediaSeekSettings.LargeSeconds))
-    Hotkey("^!+F9", (*) => seeker.Enqueue(-MediaSeekSettings.SmallSeconds))
-    Hotkey("^!+F10", (*) => seeker.Enqueue(MediaSeekSettings.SmallSeconds))
+    for key, seconds in MediaSeekSettings.Hotkeys
+        Hotkey(key, ObjBindMethod(seeker, "Enqueue", seconds))
 }
 
 class MediaSeeker {
@@ -27,15 +29,16 @@ class MediaSeeker {
         this.Settings := settings
         this.Api := api
         this.Pending := []
+        this.Session := 0
         this.Operation := 0
-        this.Last := 0
+        this.LastSeek := 0
         this.LastSentAt := -settings.SendIntervalMs
         this.Running := false
         this.Busy := false
         this.Timer := ObjBindMethod(this, "Tick")
     }
 
-    Enqueue(seconds) {
+    Enqueue(seconds, *) {
         ; Only queue manipulation is critical; no COM calls or waits here.
         previousCritical := Critical()
         this.Pending.Push(seconds)
@@ -44,36 +47,19 @@ class MediaSeeker {
             SetTimer(this.Timer, 15)
         }
         Critical(previousCritical)
-        if this.Settings.ShowPosition && this.Last
-            && (this.Operation || A_TickCount - this.Last.At <= 500) {
-            position := this.Last.Target + (A_TickCount - this.Last.At) * 10000 * this.Last.Rate
-            position := MediaClamp(position, this.Last.Minimum, this.Last.Maximum)
-            target := MediaTarget(position, this.Pending, this.Last.Minimum, this.Last.Maximum)
-            MediaShowPosition(this.Last.App, target, this.Last.Maximum, this.Settings.PositionDisplayMs)
-        }
     }
 
     Tick() {
         if this.Busy
             return
         this.Busy := true
-        try {
-            this.Update(A_TickCount)
-        } catch {
-            if this.Operation {
-                try this.Api.Cancel(this.Operation)
-            }
-            this.Operation := 0
-            this.Last := 0
-            this.Pending := []
-            this.Api.Reset()
-            if this.Settings.ShowPosition
-                ToolTip()
-        } finally {
+        try this.Update(A_TickCount)
+        finally {
             ; Do not race an Enqueue while stopping the timer.
             Critical
             this.Busy := false
             if !this.Pending.Length && !this.Operation {
+                this.Session := 0
                 SetTimer(this.Timer, 0)
                 this.Running := false
             }
@@ -81,64 +67,101 @@ class MediaSeeker {
     }
 
     Update(now) {
-        if this.Operation {
-            if this.Api.IsPending(this.Operation) {
-                if now - this.LastSentAt >= this.Settings.TimeoutMs
-                    throw Error("Media operation timed out")
-                return
-            }
-            succeeded := this.Api.SeekResult(this.Operation)
-            this.Operation := 0
-            if !succeeded {
-                this.Last := 0
-                if this.Settings.ShowPosition
-                    ToolTip()
-            }
-        }
-        if !this.Pending.Length || now - this.LastSentAt < this.Settings.SendIntervalMs
+        if !this.FinishSeek(now) || !this.Pending.Length
             return
 
         readStarted := A_TickCount
-        snapshot := this.Api.ReadSnapshot()
+        try {
+            if !this.Session
+                this.Session := this.Api.CurrentSession()
+            if this.Session && now - this.LastSentAt < this.Settings.SendIntervalMs
+                return
+            snapshot := this.Session ? this.Api.ReadSnapshot(this.Session) : 0
+        } catch {
+            this.Api.Reset()
+            snapshot := 0
+        }
         now += A_TickCount - readStarted
-        ; ReadSnapshot can yield during first-time manager initialization.
-        Critical
-        inputs := this.Pending
-        this.Pending := []
-        Critical("Off")
+        ; Session acquisition can yield while the manager is initializing.
+        inputs := this.TakePending()
         if !snapshot {
-            this.Last := 0
+            this.Session := 0
+            this.ClearLastSeek()
             return
         }
 
-        ; Until the player publishes a new timeline, its position may still
-        ; predate our successful seek. Keep accumulating from our own target.
-        sameTimeline := this.Last
-            && this.Last.SessionKey = snapshot.SessionKey
-            && this.Last.Updated = snapshot.Updated
-            && this.Last.Minimum = snapshot.Minimum && this.Last.Maximum = snapshot.Maximum
-        position := sameTimeline
-            ? this.Last.Target + (now - this.Last.At) * 10000 * snapshot.Rate
-            : snapshot.Position
-        position := MediaClamp(position, snapshot.Minimum, snapshot.Maximum)
-        target := MediaTarget(position, inputs, snapshot.Minimum, snapshot.Maximum)
+        lastSeek := this.LastSeek && this.LastSeek.Session.Key = this.Session.Key ? this.LastSeek : 0
+        plan := MediaPlanSeek(snapshot, inputs, lastSeek, now)
+        if plan.ShouldSend {
+            this.LastSentAt := now
+            try this.Operation := this.Api.BeginSeek(this.Session, plan.Target)
+            catch {
+                this.ClearLastSeek()
+                return
+            }
+            this.LastSeek := {Session: this.Session, Timeline: snapshot,
+                Target: plan.Target, Position: plan.Target, At: now}
+        } else if plan.SameTimeline {
+            ; Re-anchor the estimate at the latest observed playback rate.
+            lastSeek.Timeline := snapshot
+            lastSeek.Position := plan.Position
+            lastSeek.At := now
+        } else
+            this.LastSeek := 0
 
         if this.Settings.ShowPosition
-            MediaShowPosition(snapshot.App, target, snapshot.Maximum, this.Settings.PositionDisplayMs)
-
-        ; Skip unchanged positions, including repeated requests at either boundary
-        ; while the player is still publishing the pre-seek timeline.
-        duplicateBoundary := sameTimeline && target = this.Last.Target
-            && (target = snapshot.Minimum || target = snapshot.Maximum)
-        if target = Round(position) || duplicateBoundary
-            return
-
-        this.Operation := this.Api.BeginSeek(snapshot.Session, target)
-        this.LastSentAt := now
-        this.Last := {SessionKey: snapshot.SessionKey, Updated: snapshot.Updated,
-            Minimum: snapshot.Minimum, Maximum: snapshot.Maximum, Target: target, At: now,
-            Session: snapshot.Session, App: snapshot.App, Rate: snapshot.Rate}
+            MediaShowPosition(snapshot.App, plan.Target, snapshot.Maximum, this.Settings.PositionDisplayMs)
     }
+
+    TakePending() {
+        previousCritical := Critical()
+        inputs := this.Pending
+        this.Pending := []
+        Critical(previousCritical)
+        return inputs
+    }
+
+    FinishSeek(now) {
+        if !this.Operation
+            return true
+        operation := this.Operation
+        succeeded := false
+        try {
+            if this.Api.IsPending(operation) {
+                if now - this.LastSentAt < this.Settings.TimeoutMs
+                    return false
+                try this.Api.Cancel(operation)
+            } else
+                succeeded := this.Api.SeekResult(operation)
+        } catch {
+            try this.Api.Cancel(operation)
+        }
+        this.Operation := 0
+        if !succeeded
+            this.ClearLastSeek()
+        return true
+    }
+
+    ClearLastSeek() {
+        this.LastSeek := 0
+        if this.Settings.ShowPosition
+            MediaHidePosition()
+    }
+}
+
+MediaPlanSeek(snapshot, inputs, lastSeek, now) {
+    ; A player can still report the position from before the last successful seek.
+    sameTimeline := lastSeek && lastSeek.Timeline.Updated = snapshot.Updated
+        && lastSeek.Timeline.Minimum = snapshot.Minimum && lastSeek.Timeline.Maximum = snapshot.Maximum
+    position := sameTimeline
+        ? lastSeek.Position + (now - lastSeek.At) * 10000 * lastSeek.Timeline.Rate
+        : snapshot.Position
+    position := MediaClamp(position, snapshot.Minimum, snapshot.Maximum)
+    target := MediaTarget(position, inputs, snapshot.Minimum, snapshot.Maximum)
+    duplicateBoundary := sameTimeline && target = lastSeek.Target
+        && (target = snapshot.Minimum || target = snapshot.Maximum)
+    return {Position: position, Target: target, SameTimeline: sameTimeline,
+        ShouldSend: target != Round(position) && !duplicateBoundary}
 }
 
 MediaClamp(position, minimum, maximum) => Min(maximum, Max(minimum, position))
@@ -192,13 +215,15 @@ class MediaApi {
     CurrentSession() {
         if !this.Manager
             this.Manager := MediaManager(this.TimeoutMs)
-        return MediaGet(this.Manager, MediaAbi.Manager.GetCurrentSession)
-    }
-
-    ReadSnapshot() {
-        session := this.CurrentSession()
+        session := MediaGet(this.Manager, MediaAbi.Manager.GetCurrentSession)
         if !session
             return 0
+        identity := ComObjQuery(session, "{00000000-0000-0000-C000-000000000046}")
+        return {Handle: session, Key: identity.Ptr}
+    }
+
+    ReadSnapshot(selectedSession) {
+        session := selectedSession.Handle
         playback := MediaGet(session, MediaAbi.Session.GetPlaybackInfo)
         controls := MediaGet(playback, MediaAbi.Playback.Controls)
         if !MediaGet(controls, MediaAbi.Controls.IsPlaybackPositionEnabled, "uchar")
@@ -221,8 +246,7 @@ class MediaApi {
             DllCall("GetSystemTimeAsFileTime", "int64*", &now := 0)
             position += Max(0, now - updated) * rate
         }
-        identity := ComObjQuery(session, "{00000000-0000-0000-C000-000000000046}")
-        return {Session: session, SessionKey: identity.Ptr, App: this.SourceApp(session),
+        return {App: this.SourceApp(session),
             Position: MediaClamp(position, minimum, maximum), Updated: updated,
             Minimum: minimum, Maximum: maximum, Rate: rate}
     }
@@ -239,7 +263,7 @@ class MediaApi {
     }
 
     BeginSeek(session, target) {
-        ComCall(MediaAbi.Session.TryChangePlaybackPositionAsync, session,
+        ComCall(MediaAbi.Session.TryChangePlaybackPositionAsync, session.Handle,
             "int64", target, "ptr*", &operation := 0)
         return ComValue(13, operation, 1)
     }
