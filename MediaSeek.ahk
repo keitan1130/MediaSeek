@@ -9,6 +9,7 @@ MediaSeekSettings := {
         "^!+F9", -1,
         "^!+F10", 1
     ),
+    SwitchSessionKey: "^!+F11",
     SendIntervalMs: 100,
     TimeoutMs: 1500,
     ShowPosition: true,
@@ -22,6 +23,7 @@ if A_LineFile = A_ScriptFullPath {
             throw ValueError("Hotkey " key " must have a nonzero number of seconds")
         Hotkey(key, ObjBindMethod(seeker, "Enqueue", seconds))
     }
+    Hotkey(MediaSeekSettings.SwitchSessionKey, ObjBindMethod(seeker, "Enqueue", MediaSeeker.SwitchSessionCommand))
 }
 
 class MediaTiming {
@@ -30,6 +32,8 @@ class MediaTiming {
 }
 
 class MediaSeeker {
+    static SwitchSessionCommand := "switch-session"
+
     __New(settings, api) {
         for name in ["SendIntervalMs", "TimeoutMs", "PositionDisplayMs"] {
             milliseconds := settings.%name%
@@ -43,6 +47,7 @@ class MediaSeeker {
         this.PositionDisplay := settings.ShowPosition ? MediaPositionDisplay(settings.PositionDisplayMs) : 0
         this.Pending := []
         this.Session := 0
+        this.SelectedSession := 0
         this.Operation := 0
         this.CancelDeadline := 0
         this.BlockedSeeks := Map()
@@ -53,10 +58,10 @@ class MediaSeeker {
         this.Timer := ObjBindMethod(this, "Tick")
     }
 
-    Enqueue(seconds, *) {
+    Enqueue(command, *) {
         ; Only queue manipulation is critical; no COM calls or waits here.
         previousCritical := Critical()
-        this.Pending.Push(seconds)
+        this.Pending.Push(command)
         if !this.Running {
             if this.PositionDisplay
                 this.PositionDisplay.CaptureMonitor()
@@ -87,12 +92,17 @@ class MediaSeeker {
     Update(now) {
         if !this.FinishSeek(now) || !this.Pending.Length
             return
+        if this.Pending[1] = MediaSeeker.SwitchSessionCommand {
+            this.Pending.RemoveAt(1)
+            this.SelectNextSession(now)
+            return
+        }
 
         readStarted := MediaNowMs()
         try {
             if !this.Session {
                 this.ReleaseFinishedSeeks()
-                this.Session := this.Api.CurrentSession()
+                this.Session := this.SelectedSession ? this.SelectedSession : this.Api.CurrentSession()
                 if this.Session && this.BlockedSeeks.Has(this.Session.Key) {
                     this.DropBatch()
                     return
@@ -107,12 +117,14 @@ class MediaSeeker {
         }
         now += MediaNowMs() - readStarted
         if !snapshot {
+            if this.Session && this.SelectedSession && this.Session.Key = this.SelectedSession.Key
+                this.SelectedSession := 0
             this.DropBatch()
             return
         }
 
         ; Session acquisition can yield while the manager is initializing.
-        inputs := this.TakePending()
+        inputs := this.TakeSeeks()
         lastSeek := this.LastSeek && this.LastSeek.Session.Key = this.Session.Key ? this.LastSeek : 0
         plan := MediaPlanSeek(snapshot, inputs, lastSeek, now)
         if plan.ShouldSend {
@@ -136,12 +148,63 @@ class MediaSeeker {
             this.ShowPosition(plan.Target, snapshot.EndTime)
     }
 
-    TakePending() {
+    TakeSeeks() {
         previousCritical := Critical()
-        inputs := this.Pending
-        this.Pending := []
+        inputs := []
+        ; A switch separates the seeks for the old and new session.
+        for command in this.Pending {
+            if command = MediaSeeker.SwitchSessionCommand
+                break
+            inputs.Push(command)
+        }
+        if inputs.Length
+            this.Pending.RemoveAt(1, inputs.Length)
         Critical(previousCritical)
         return inputs
+    }
+
+    SelectNextSession(now) {
+        try sessions := this.Api.GetSessions()
+        catch {
+            this.Api.Reset()
+            return
+        }
+        if !sessions.Length
+            return
+        this.ReleaseFinishedSeeks()
+
+        current := this.SelectedSession ? this.SelectedSession : this.Session
+        if !current
+            try current := this.Api.CurrentSession()
+        currentIndex := 0
+        if current {
+            for index, session in sessions {
+                if session.Key = current.Key {
+                    currentIndex := index
+                    break
+                }
+            }
+        }
+
+        Loop sessions.Length {
+            candidate := sessions[Mod(currentIndex + A_Index - 1, sessions.Length) + 1]
+            if this.BlockedSeeks.Has(candidate.Key)
+                continue
+            snapshot := 0
+            try snapshot := this.Api.ReadSnapshot(candidate, this.Settings.ShowPosition)
+            if !snapshot
+                continue
+
+            this.SelectedSession := candidate
+            this.Session := candidate
+            if this.LastSeek && this.LastSeek.Session.Key != candidate.Key
+                this.ClearLastSeek()
+            if this.PositionDisplay {
+                plan := MediaPlanSeek(snapshot, [], 0, now)
+                this.ShowPosition(plan.Target, snapshot.EndTime)
+            }
+            return
+        }
     }
 
     FinishSeek(now) {
@@ -201,7 +264,7 @@ class MediaSeeker {
     }
 
     DropBatch() {
-        this.TakePending()
+        this.TakeSeeks()
         this.Session := 0
         this.ClearLastSeek()
     }
@@ -328,8 +391,9 @@ MediaFormatTime(ticks) {
 
 ; ABI method slots are grouped by their owning interface, not by numeric value.
 class MediaAbi {
-    static Manager := {GetCurrentSession: 6}
+    static Manager := {GetCurrentSession: 6, GetSessions: 7}
     static ManagerStatics := {RequestAsync: 6}
+    static VectorView := {GetAt: 6, Size: 7}
     static Session := {SourceAppUserModelId: 6, GetTimelineProperties: 8,
         GetPlaybackInfo: 9, TryChangePlaybackPositionAsync: 24}
     static Playback := {Controls: 6, Status: 7, Rate: 10}
@@ -351,12 +415,34 @@ class MediaApi {
 
     Reset() => this.Manager := 0
 
-    CurrentSession() {
+    SessionManager() {
         if !this.Manager
             this.Manager := MediaManager(this.TimeoutMs)
-        session := MediaGet(this.Manager, MediaAbi.Manager.GetCurrentSession)
-        if !session
-            return 0
+        return this.Manager
+    }
+
+    CurrentSession() {
+        session := MediaGet(this.SessionManager(), MediaAbi.Manager.GetCurrentSession)
+        return session ? this.DescribeSession(session) : 0
+    }
+
+    GetSessions() {
+        view := MediaGet(this.SessionManager(), MediaAbi.Manager.GetSessions)
+        sessions := []
+        if !view
+            return sessions
+        count := MediaGet(view, MediaAbi.VectorView.Size, "uint")
+        Loop count {
+            try {
+                ComCall(MediaAbi.VectorView.GetAt, view, "uint", A_Index - 1, "ptr*", &handle := 0)
+                if handle
+                    sessions.Push(this.DescribeSession(ComValue(13, handle, 1)))
+            }
+        }
+        return sessions
+    }
+
+    DescribeSession(session) {
         identity := ComObjQuery(session, "{00000000-0000-0000-C000-000000000046}")
         return {Handle: session, Key: identity.Ptr}
     }
