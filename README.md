@@ -46,19 +46,6 @@ Windowsが選んだメディアセッションを操作します。別のアプ�
 COMのメソッド番号は `MediaAbi` にインターフェース別に集約しています。
 位置の取得・シーク要求・完了確認は `MediaApi`、入力と送信間隔の管理は `MediaSeeker` が担当します。
 
-## テスト
-
-PowerShellでこのフォルダーを開き、次を実行します。
-
-```powershell
-& 'C:\Program Files\AutoHotkey\v2\AutoHotkey64.exe' /ErrorStdOut .\MediaSeek.Tests.ahk | Out-String
-```
-
-テストは仮のプレーヤーを使い、実際の再生位置を変更しません。
-連打の集約、送信間隔、非同期処理中の入力保持、両端の重複省略、
-対象の変更、失敗・タイムアウト時の復旧、時間表示を確認します。
-末尾に `--live-read` を追加すると、実際のWindowsメディアAPIの読み取りも確認します。
-
 ## 常駐
 
 `MediaSeek.ahk` をダブルクリックすると常駐し、別のアプリを操作中も使えます。
