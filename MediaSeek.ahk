@@ -307,7 +307,9 @@ MediaNowMs() => DllCall("GetTickCount64", "int64")
 MediaTimelineElapsed(updated, utcNow) {
     if updated <= 0
         return 0
-    return Min(Max(0, utcNow - updated), MediaTiming.PositionEstimateMs * MediaTiming.TicksPerMs)
+    ; Position is anchored at LastUpdatedTime, which may remain unchanged during playback.
+    ; Only the fallback for an unacknowledged seek is limited to one second.
+    return Max(0, utcNow - updated)
 }
 
 MediaClamp(position, minimum, maximum) => Min(maximum, Max(minimum, position))
